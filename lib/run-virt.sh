@@ -75,7 +75,7 @@ truncate -s 64M "$EFI_CODE_PADDED"
 case "$(uname -s)-$(uname -m)" in
     Darwin-arm64)  ACCEL=(-accel hvf -cpu host) ;;
     Linux-aarch64) ACCEL=(-accel kvm -cpu host) ;;
-    *)             ACCEL=(-accel tcg -cpu max) ;;  # x86 hosts: full emulation, slow
+    *)             ACCEL=(-accel tcg,thread=multi,tb-size=512 -cpu max,pauth-impdef=on) ;;  # x86 hosts: faster TCG
 esac
 
 # The Comet panel's 1080x1240. Homebrew qemu has no virgl, so on macOS the guest renders with
@@ -87,7 +87,13 @@ if [[ -n $HEADLESS ]]; then
     GPU=(-device virtio-gpu-pci,xres=1080,yres=1240 -display none)
 elif [[ -n $FRAME ]]; then
     # VNC on a Unix socket only; the hub relays it to the frame page (lib/frame.html).
-    GPU=(-device virtio-gpu-pci,xres=1080,yres=1240 -display none -vnc unix:vnc.sock)
+    # On Linux, use host GL via egl-headless when QEMU supports both egl-headless and virgl.
+    if [[ "$(uname -s)" == Linux ]] && "$QEMU" -display help 2>/dev/null | grep -qw 'egl-headless' &&
+       "$QEMU" -device help 2>/dev/null | grep -q '"virtio-gpu-gl-pci"'; then
+        GPU=(-device virtio-gpu-gl-pci,xres=1080,yres=1240 -display egl-headless -vnc unix:vnc.sock,lossy=off)
+    else
+        GPU=(-device virtio-gpu-pci,xres=1080,yres=1240 -display none -vnc unix:vnc.sock,lossy=off)
+    fi
 elif [[ "$(uname -s)" == Darwin ]] && "$QEMU" -device help 2>/dev/null | grep -q '"virtio-gpu-gl-pci"'; then
     GPU=(-device virtio-gpu-gl-pci,xres=1080,yres=1240 -display cocoa,gl=es,zoom-to-fit=on)
 elif [[ "$(uname -s)" == Darwin ]]; then

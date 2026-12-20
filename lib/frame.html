@@ -209,9 +209,13 @@ import RFB from "/novnc/core/rfb.js";  // vendored in lib/novnc, served by the h
 
 const $ = (s, el = document) => el.querySelector(s);
 const log = (line) => { const l = $("#log"); l.textContent = (line + "\n" + l.textContent).slice(0, 4000); };
+const TOKEN = new URLSearchParams(location.search).get("token") || "";
+if (TOKEN) history.replaceState(null, "", "/");
+const AUTH_HEADERS = { "X-Mechumu": "1", "X-Mechumu-Token": TOKEN };
+const WS_QUERY = `?token=${encodeURIComponent(TOKEN)}`;
 
 async function cmd(line, quiet) {
-  const r = await fetch("/cmd", { method: "POST", headers: { "X-Mechumu": "1" }, body: line });
+  const r = await fetch("/cmd", { method: "POST", headers: AUTH_HEADERS, body: line });
   const text = await r.text();
   if (!quiet || !text.startsWith("ok")) log(`${line} → ${text}`);
   return text;
@@ -219,7 +223,7 @@ async function cmd(line, quiet) {
 
 // --- screen ------------------------------------------------------------------------------------
 function connect() {
-  const rfb = new RFB($("#vnc"), `ws://${location.host}/vnc`);
+  const rfb = new RFB($("#vnc"), `ws://${location.host}/vnc${WS_QUERY}`);
   rfb.scaleViewport = true;
   rfb.focusOnClick = false;  // the Comet has no keyboard of its own: keys go to the keyboard extension
   rfb.viewOnly = true;  // and no mouse: the screen takes touches (below)
@@ -237,7 +241,7 @@ connect();
 const stamp = () => new Date().toISOString().slice(0, 19).replace(/[-:]/g, "").replace("T", "-");
 const save = (blob, name) => { const a = Object.assign(document.createElement("a"), { href: URL.createObjectURL(blob), download: name }); a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 10000); };
 $("#shot").addEventListener("click", async () => {
-  const r = await fetch("/screenshot", { headers: { "X-Mechumu": "1" } });
+  const r = await fetch("/screenshot", { headers: AUTH_HEADERS });
   if (!r.ok) return log(`screenshot → error ${r.status}`);
   save(await r.blob(), `comet-${stamp()}.png`);
   log("screenshot saved");
@@ -287,7 +291,7 @@ $("#save").addEventListener("click", async () => {
 // A click-drag is one finger; Ctrl-drag is a pinch, the second finger mirrored about the screen's
 // centre (as in Android's emulator); the wheel swipes; a real touchscreen's fingers each get a slot.
 let touchWs;
-(function touchSocket() { touchWs = new WebSocket(`ws://${location.host}/touch`); touchWs.onclose = () => setTimeout(touchSocket, 2000); })();
+(function touchSocket() { touchWs = new WebSocket(`ws://${location.host}/touch${WS_QUERY}`); touchWs.onclose = () => setTimeout(touchSocket, 2000); })();
 const touch = (m) => touchWs.readyState === 1 && touchWs.send(m);
 const screenEl = $("#vnc");
 const fingers = new Map();  // pointerId -> its slots
@@ -295,7 +299,7 @@ const fingers = new Map();  // pointerId -> its slots
 // shortcut: polled every 2 s, so a slider drag shows in steps; push it from the guest if that matters.
 async function backlight() {
   try {
-    const r = await (await fetch("/cmd", { method: "POST", headers: { "X-Mechumu": "1" }, body: "ctl brightness" })).text();
+    const r = await (await fetch("/cmd", { method: "POST", headers: AUTH_HEADERS, body: "ctl brightness" })).text();
     const m = r.match(/^ok brightness (\d+)%/);
     if (m) screenEl.style.filter = `brightness(${m[1] / 100})`;
   } catch {}  // booting, or quitting: keep the last level

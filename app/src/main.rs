@@ -18,26 +18,34 @@ use wry::WebViewBuilder;
 const DEFAULT_HUB: &str = "127.0.0.1:8090";
 
 /// One command to the hub, as the page sends them (POST /cmd); its reply line, if it answered.
-fn hub_command(hub: &str, line: &str) -> Option<String> {
+fn hub_command(hub: &str, token: &str, line: &str) -> Option<String> {
     let mut sock = TcpStream::connect(hub).ok()?;
     sock.set_read_timeout(Some(Duration::from_secs(60))).ok()?;
     write!(
         sock,
-        "POST /cmd HTTP/1.1\r\nHost: {hub}\r\nX-Mechumu: 1\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{line}",
+        "POST /cmd HTTP/1.1\r\nHost: {hub}\r\nX-Mechumu: 1\r\nX-Mechumu-Token: {token}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{line}",
         line.len()
     )
     .ok()?;
     let mut reply = String::new();
     sock.read_to_string(&mut reply).ok()?;
-    reply.split("\r\n\r\n").nth(1).map(|body| body.trim().to_string())
+    reply
+        .split("\r\n\r\n")
+        .nth(1)
+        .map(|body| body.trim().to_string())
 }
 
 fn hub_up(hub: &str) -> bool {
-    hub.parse().ok().is_some_and(|addr| TcpStream::connect_timeout(&addr, Duration::from_millis(300)).is_ok())
+    hub.parse()
+        .ok()
+        .is_some_and(|addr| TcpStream::connect_timeout(&addr, Duration::from_millis(300)).is_ok())
 }
 
 fn downloads() -> PathBuf {
-    std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default().join("Downloads")
+    std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_default()
+        .join("Downloads")
 }
 
 enum Tick {
@@ -45,8 +53,15 @@ enum Tick {
 }
 
 fn main() -> wry::Result<()> {
-    let url = std::env::args().nth(1).unwrap_or_else(|| format!("http://{DEFAULT_HUB}/"));
-    let hub = url.trim_start_matches("http://").trim_end_matches('/').to_string();
+    let url = std::env::args()
+        .nth(1)
+        .unwrap_or_else(|| format!("http://{DEFAULT_HUB}/"));
+    let rest = url.trim_start_matches("http://");
+    let hub = rest.split('/').next().unwrap_or(DEFAULT_HUB).to_string();
+    let token = rest
+        .split_once("token=")
+        .map(|(_, t)| t.split('&').next().unwrap_or("").to_string())
+        .unwrap_or_default();
     let event_loop = EventLoopBuilder::<Tick>::with_user_event().build();
     let window = WindowBuilder::new()
         .with_title("Virtual Comet")
@@ -73,7 +88,10 @@ fn main() -> wry::Result<()> {
     let builder = WebViewBuilder::new()
         .with_url(&url)
         .with_download_started_handler(|_url, path| {
-            let name = path.file_name().map(|n| n.to_owned()).unwrap_or_else(|| "comet-download".into());
+            let name = path
+                .file_name()
+                .map(|n| n.to_owned())
+                .unwrap_or_else(|| "comet-download".into());
             *path = downloads().join(name);
             true
         });
@@ -90,12 +108,15 @@ fn main() -> wry::Result<()> {
         *control_flow = ControlFlow::Wait;
         match event {
             Event::NewEvents(StartCause::Init) => {}
-            Event::WindowEvent { event: WindowEvent::CloseRequested, .. } => {
+            Event::WindowEvent {
+                event: WindowEvent::CloseRequested,
+                ..
+            } => {
                 // Save and quit (Quick Boot); if saving fails (still booting, say), quit anyway.
-                match hub_command(&hub, "stop") {
+                match hub_command(&hub, &token, "stop") {
                     Some(reply) if reply.starts_with("ok") => {}
                     _ => {
-                        hub_command(&hub, "quit");
+                        hub_command(&hub, &token, "quit");
                     }
                 }
                 *control_flow = ControlFlow::Exit;

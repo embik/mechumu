@@ -25,6 +25,7 @@ done
 
 LIB=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 cd "${MECHUMU_OUT:?}"
+umask 077  # keep sockets (qmp, vnc, hub, comet-ctl, uart) and runtime files owner-only
 SSH_PORT=${MECHUMU_SSH_PORT:-2222}
 USBIP_PORT=${MECHUMU_USBIP_PORT:-3240}
 FRAME_PORT=${MECHUMU_FRAME_PORT:-8090}
@@ -104,8 +105,10 @@ if [[ -n $HEADLESS ]]; then
     AUDIO=(-audiodev none,id=snd0 -device intel-hda -device hda-output,audiodev=snd0)
 elif [[ "$(uname -s)" == Darwin ]]; then
     AUDIO=(-audiodev coreaudio,id=snd0 -device intel-hda -device hda-output,audiodev=snd0)
+elif [[ -n ${MECHUMU_MIC:-} ]]; then
+    AUDIO=(-device intel-hda -device hda-duplex)  # opt-in host mic passthrough
 else
-    AUDIO=(-device intel-hda -device hda-duplex)  # QEMU's default backend: PipeWire, PulseAudio, ...
+    AUDIO=(-device intel-hda -device hda-output)  # playback only; set MECHUMU_MIC=1 for mic input
 fi
 
 # Settings for the guest travel as systemd credentials in SMBIOS OEM strings; QEMU option values
@@ -124,9 +127,13 @@ done
 # The extension connector (`mechumu ext`): USB/IP for the connector's USB, I2C, GPIO and ADC pins,
 # and the other ends of UART1/UART2 above. It exits when QEMU, which takes over this process, does.
 # MECHUMU_RESUME: after a Quick Boot the hub sets the guest's clock and reattaches its buses.
-MECHUMU_QEMU_PID=$$ MECHUMU_RESUME=$RESUME MECHUMU_USBIP_PORT=$USBIP_PORT MECHUMU_FRAME_PORT=$FRAME_PORT python3 "$LIB/hub.py" >hub.log 2>&1 &  # $$ becomes QEMU at the exec below
+FRAME_TOKEN=
+[[ -n $FRAME ]] && FRAME_TOKEN=$(python3 -c 'import secrets; print(secrets.token_urlsafe(32))')
+MECHUMU_QEMU_PID=$$ MECHUMU_RESUME=$RESUME MECHUMU_USBIP_PORT=$USBIP_PORT MECHUMU_FRAME=$FRAME \
+    MECHUMU_FRAME_PORT=$FRAME_PORT MECHUMU_FRAME_TOKEN=$FRAME_TOKEN \
+    python3 "$LIB/hub.py" >hub.log 2>&1 &  # $$ becomes QEMU at the exec below
 if [[ -n $FRAME ]]; then
-    url=http://127.0.0.1:${FRAME_PORT}/
+    url="http://127.0.0.1:${FRAME_PORT}/?token=${FRAME_TOKEN}"
     echo "mechumu: the device frame is at $url"
     # The frame app (app/), built on first use if Rust is installed; otherwise a browser tab.
     frame_app() {

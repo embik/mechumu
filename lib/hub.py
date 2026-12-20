@@ -13,7 +13,22 @@ an always-present DLN-2 adapter carrying the connector's I2C, GPIO and ADC pins 
 comet-simd in the guest does the importing when told to over the control port. UART1 and UART2 are
 QEMU PCI serial ports whose other ends (uart1.sock, uart2.sock) the hub holds for the model.
 """
-import base64, errno, hashlib, http.server, importlib.util, json, os, socket, struct, sys, threading, time
+import base64
+import errno
+import hashlib
+import hmac
+import http.server
+import importlib.util
+import json
+import os
+import re
+import secrets
+import socket
+import struct
+import sys
+import threading
+import time
+import urllib.parse
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -118,8 +133,13 @@ class Hub:
         i2s = self.i2s if self.ext and self.ext.i2s else None  # its sound card only with an I2S extension
         return {"1-1": self.ext, "1-2": self.bridge, "1-3": self.sensors, "1-4": i2s}.get(busid)
 
-    def load(self, spec):
-        path = spec if spec.endswith(".py") else os.path.join(EXTENSIONS, f"{spec}.py")
+    def load(self, spec, *, allow_custom=True):
+        if not allow_custom:
+            if not re.fullmatch(r"[A-Za-z0-9_-]+", spec):
+                raise ValueError("custom .py extensions must be attached via 'mechumu ext attach <path>'")
+            path = os.path.join(EXTENSIONS, f"{spec}.py")
+        else:
+            path = spec if spec.endswith(".py") else os.path.join(EXTENSIONS, f"{spec}.py")
         if not os.path.isfile(path):
             builtin = sorted(f[:-3] for f in os.listdir(EXTENSIONS) if f.endswith(".py") and f != "example.py")
             raise ValueError(f"no extension {spec!r}; built in: {', '.join(builtin)}, or a path to a .py model")
@@ -255,11 +275,11 @@ class Hub:
             time.sleep(1)
         print(f"hub: the guest didn't resume: {reply}", flush=True)
 
-    def handle(self, line):
+    def handle(self, line, *, allow_custom=True):
         cmd, *args = line.split()
         with self.lock:
             if cmd == "attach" and len(args) == 1:
-                ext, name = self.load(args[0])
+                ext, name = self.load(args[0], allow_custom=allow_custom)
                 self.unplug()
                 ext.connector = self
                 self.ext, self.name = ext, name  # the guest's attach swaps out any previous one
@@ -309,7 +329,7 @@ class Hub:
             conn, _ = sock.accept()
             threading.Thread(target=self.control_conn, args=(conn,), daemon=True).start()
 
-    def reply(self, line):
+    def reply(self, line, *, via_http=False):
         if line.startswith("ctl "):
             cmd, *args = line[4:].split() or [""]
             try:
@@ -318,6 +338,8 @@ class Hub:
                 if cmd in ("tap", "swipe"):
                     return self.touch.gesture(cmd, args)
                 if cmd == "screenshot" and len(args) == 1 and args[0].endswith(".png"):
+                    if via_http:
+                        return "error screenshot path not allowed over HTTP; use GET /screenshot or 'mechumu ctl screenshot'"
                     self.qmp("screendump", filename=args[0], format="png")
                     return f"ok saved {args[0]}"
                 if cmd in ("light", "tilt", "accel", "gyro", "heading", "sensors"):
@@ -331,7 +353,7 @@ class Hub:
             if line == "quit":  # the frame app's window closed and saving failed: just stop QEMU
                 threading.Timer(0.5, lambda: self.qmp("quit")).start()
                 return "ok quitting"
-            return "ok " + (self.quickboot_save() if line == "stop" else self.handle(line))
+            return "ok " + (self.quickboot_save() if line == "stop" else self.handle(line, allow_custom=not via_http))
         except Exception as e:
             return f"error {e}"
 
@@ -342,10 +364,10 @@ class Hub:
 
 class Frame(http.server.BaseHTTPRequestHandler):
     """The device frame (`mechumu run --frame`): the page, its commands, and the screen's VNC stream
-    as a WebSocket. Localhost only, and only for the page itself: commands need a header a
-    cross-site request can't send, the WebSocket checks Origin, and Host is checked against DNS
-    rebinding; QEMU's VNC listens on a Unix socket, never on TCP."""
+    as a WebSocket. Localhost only, gated by a per-run random token, Host check against DNS
+    rebinding, and Origin check on WebSockets; QEMU's VNC listens on a Unix socket, never on TCP."""
     hub = None
+    token = ""
 
     def log_message(self, *args):
         pass
@@ -353,18 +375,28 @@ class Frame(http.server.BaseHTTPRequestHandler):
     def allowed(self):
         return self.headers.get("Host") == f"127.0.0.1:{FRAME_PORT}"
 
+    def valid_token(self, candidate):
+        return bool(self.token) and hmac.compare_digest(candidate or "", self.token)
+
     def do_GET(self):
         if not self.allowed():
             return self.send_error(403)
-        if self.path == "/":
+        parsed = urllib.parse.urlsplit(self.path)
+        route = parsed.path
+        qs = urllib.parse.parse_qs(parsed.query)
+        if route == "/":
+            if not self.valid_token(qs.get("token", [""])[0]):
+                return self.send_error(403)
             self.send_body(open(os.path.join(HERE, "frame.html"), "rb").read(), "text/html; charset=utf-8")
-        elif self.path.startswith("/novnc/"):  # noVNC, vendored in lib/novnc
+        elif route.startswith("/novnc/"):  # noVNC, vendored in lib/novnc
             root = os.path.join(HERE, "novnc")
-            path = os.path.realpath(os.path.join(root, self.path[len("/novnc/"):].split("?")[0]))
+            path = os.path.realpath(os.path.join(root, route[len("/novnc/"):]))
             if not path.startswith(root + os.sep) or not path.endswith(".js") or not os.path.isfile(path):
                 return self.send_error(404)
             self.send_body(open(path, "rb").read(), "text/javascript; charset=utf-8")
-        elif self.path == "/screenshot" and self.headers.get("X-Mechumu") == "1":
+        elif route == "/screenshot":
+            if self.headers.get("X-Mechumu") != "1" or not self.valid_token(self.headers.get("X-Mechumu-Token")):
+                return self.send_error(403)
             path = f".frame-shot-{threading.get_ident()}.png"
             try:
                 self.hub.qmp("screendump", filename=os.path.abspath(path), format="png")
@@ -375,10 +407,10 @@ class Frame(http.server.BaseHTTPRequestHandler):
                 if os.path.exists(path):
                     os.unlink(path)
             self.send_body(body, "image/png")
-        elif self.path in ("/vnc", "/touch") and self.headers.get("Upgrade", "").lower() == "websocket":
-            if self.headers.get("Origin") != f"http://127.0.0.1:{FRAME_PORT}":
+        elif route in ("/vnc", "/touch") and self.headers.get("Upgrade", "").lower() == "websocket":
+            if self.headers.get("Origin") != f"http://127.0.0.1:{FRAME_PORT}" or not self.valid_token(qs.get("token", [""])[0]):
                 return self.send_error(403)
-            self.websocket_vnc() if self.path == "/vnc" else self.websocket_touch()
+            self.websocket_vnc() if route == "/vnc" else self.websocket_touch()
         else:
             self.send_error(404)
 
@@ -390,10 +422,11 @@ class Frame(http.server.BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def do_POST(self):
-        if not self.allowed() or self.headers.get("X-Mechumu") != "1" or self.path != "/cmd":
+        if (not self.allowed() or self.headers.get("X-Mechumu") != "1"
+                or not self.valid_token(self.headers.get("X-Mechumu-Token")) or self.path != "/cmd"):
             return self.send_error(403)
         line = self.rfile.read(int(self.headers.get("Content-Length", 0))).decode().strip()
-        body = self.hub.reply(line).encode()
+        body = self.hub.reply(line, via_http=True).encode()
         self.send_response(200)
         self.send_header("Content-Type", "text/plain; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
@@ -496,6 +529,7 @@ def main():
         os.unlink("hub.sock")
     control = socket.socket(socket.AF_UNIX)
     control.bind("hub.sock")
+    os.chmod("hub.sock", 0o600)
     control.listen()
     for target, sock in ((hub.serve_usbip, usbip), (hub.serve_control, control)):
         threading.Thread(target=target, args=(sock,), daemon=True).start()
@@ -503,9 +537,11 @@ def main():
         threading.Thread(target=hub.serve_uart, args=(n,), daemon=True).start()
     if os.environ.get("MECHUMU_RESUME"):
         threading.Thread(target=hub.resumed, daemon=True).start()
-    Frame.hub = hub
-    frame = bind(lambda: http.server.ThreadingHTTPServer(("127.0.0.1", FRAME_PORT), Frame))
-    threading.Thread(target=frame.serve_forever, daemon=True).start()
+    if os.environ.get("MECHUMU_FRAME"):
+        Frame.hub = hub
+        Frame.token = os.environ.get("MECHUMU_FRAME_TOKEN") or secrets.token_urlsafe(32)
+        frame = bind(lambda: http.server.ThreadingHTTPServer(("127.0.0.1", FRAME_PORT), Frame))
+        threading.Thread(target=frame.serve_forever, daemon=True).start()
     # `mechumu run` execs QEMU in our parent's process; when QEMU exits we're reparented: stop too.
     # Its pid comes from run-virt.sh: a QEMU that dies at once may be gone before we could ask.
     parent = int(os.environ.get("MECHUMU_QEMU_PID", os.getppid()))
